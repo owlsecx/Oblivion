@@ -15,7 +15,7 @@ authors = [{ name = "khaled.s.haddad" }]
 Homepage = "https://owlsec.org"
 
 [project.scripts]
-Oblivion = "oblivion.daemon_mode_for_systemd:main"
+Oblivion = "oblivion.daemon:main"
 
 [tool.setuptools]
 packages = ["oblivion"]
