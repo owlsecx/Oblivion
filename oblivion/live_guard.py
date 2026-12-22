@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from . import engine
 
-from . import engine
-
 import os
 import time
 from datetime import datetime
 
 from .engine import C, HAVE_PSUTIL, HAVE_WATCHDOG, _confirm_typed, _prompt_bool, _prompt_choice, banner, clear, color, err, is_root, nfo, ok, print_header, row, section, warn
 from .engine import _CFG
+if HAVE_PSUTIL:
+    from .engine import psutil
 from .engine import GuardEngine
 from .engine import _YARA
 from .engine import _get_engine
