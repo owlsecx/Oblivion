@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from . import engine
 
-from . import engine
-
 import os
 import time
 from typing import Any, Dict, Optional
@@ -11,6 +9,8 @@ from typing import Any, Dict, Optional
 from .engine import _ALERT_LOG
 from .engine import C, HAVE_PSUTIL, _confirm_typed, _prompt, _prompt_bool, _prompt_choice, alert_print, banner, clear, color, err, is_root, nfo, ok, print_header, section, warn
 from .engine import _CFG
+if HAVE_PSUTIL:
+    from .engine import psutil
 from .engine import file_sha256
 from .engine import _IOC_DB, _YARA
 from .engine import act_on_process, keyword_suspects, proc_protection_reason
