@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
 from collections import Counter
 
 from .engine import _ALERT_LOG
@@ -44,7 +40,7 @@ def threat_log():
         lv = e.get("level", "info")
         lc = level_colors.get(lv, C.DIM)
         print("  " + color(f"[{e['ts']}]", C.DIM) + "  " +
-              color(e["msg"][:96], lc))
+              color(e["msg"], lc))
 
     if len(filtered) > 50:
         nfo(f"(Showing last 50 of {len(filtered)} matching entries)")

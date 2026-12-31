@@ -1,19 +1,12 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
 import os
-from typing import List, Set, Tuple
+from typing import Any, Dict
 
-from .engine import _ALERT_LOG
-from .engine import C, _confirm_typed, _prompt, _prompt_bool, _prompt_float, alert_print, banner, clear, color, err, nfo, ok, print_header, row, section, warn
-from .engine import _CFG
-from .engine import NOISY_EXT, SUSPICIOUS_EXT
-from .engine import file_entropy_suspicious, file_sha256, get_ext
-from .engine import _IOC_DB, _YARA
-from .engine import _get_quarantine
+from .engine import C, _ALERT_LOG, _CFG, _YARA, _confirm_typed, _get_quarantine, _prompt, _prompt_bool, _prompt_choice, _prompt_float, alert_print, banner, clear, color, err, free_name, new_line, nfo, ok, plain, print_header, progress, row, section, warn, write_private
+from .scan import KINDS, as_json, count, scan_folder, scan_page, scan_verdict
+
+SHOWN_ENTROPY = 30
 
 def deep_scan():
     clear(); banner()
@@ -25,7 +18,6 @@ def deep_scan():
     if not os.path.isdir(path):
         err("Directory not found."); return
 
-    path  = os.path.abspath(path)
     ent_t = _prompt_float("Entropy threshold", cfg.entropy_threshold)
     check_ioc = _prompt_bool("Check IOC hashes (slower)?", cfg.ioc_check_enabled)
     use_yara  = _YARA.ready and _prompt_bool("Run YARA rules?", True)
@@ -37,119 +29,74 @@ def deep_scan():
         elif not _confirm_typed("Move flagged files into quarantine (reversible)"):
             do_quar = False
 
-    nfo(f"Scanning: {path}")
-    nfo(f"Entropy threshold: {ent_t}  |  IOC check: {check_ioc}  |  YARA: {use_yara}")
-    nfo("This may take a while on large directories…")
-    print()
-
-    susp_ext   = 0
-    hi_ent     = 0
-    checked    = 0
-    total      = 0
-    ioc_hits   = 0
-    note_hits  = 0
-    yara_hits  = 0
-    quarantine = _get_quarantine() if do_quar else None
-    q_count    = 0
-    findings: List[Tuple[str, str]] = []
-    maxb       = cfg.max_hash_mb * 1_048_576
-
-    for root, _, files in os.walk(path):
-        for fname in files:
-            fp  = os.path.join(root, fname)
-            ext = get_ext(fp)
-            total += 1
-
-            if cfg.is_excluded(fp) or os.path.islink(fp):
-                continue
-
-            # Extension check
-            if ext in SUSPICIOUS_EXT:
-                susp_ext += 1
-                msg = f"[EXT] {fp}"
-                print("\r\033[K  " + color("[EXT]", C.RED + C.BOLD) + "  " +
-                      color(fp[:70], C.WHITE))
-                _ALERT_LOG.add("critical", msg)
-                findings.append((fp, "suspicious-ext"))
-
-            # Ransom note check
-            if cfg.ransom_note_detect:
-                note = _IOC_DB.check_path(fp)
-                if note:
-                    note_hits += 1
-                    print("\r\033[K  " + color("[NOTE]", C.MAGENTA + C.BOLD) + "  " +
-                          color(f"{fp[:60]}  [{note}]", C.MAGENTA))
-                    _ALERT_LOG.add("critical", f"[NOTE] {fp}  ioc={note}")
-
-            # Entropy check (ignores valid compressed formats by magic)
-            if ext not in NOISY_EXT:
-                try:
-                    if os.path.getsize(fp) > 4_096:
-                        susp_e, e = file_entropy_suspicious(fp, ent_t, cfg.sample_bytes)
-                        checked += 1
-                        if susp_e:
-                            hi_ent += 1
-                            if hi_ent <= 30:
-                                ec = C.RED + C.BOLD if e >= 7.5 else C.ORANGE
-                                print("\r\033[K  " + color("[ENT]", ec) +
-                                      "  " + color(f"H={e:.3f}  {fp[:58]}", C.DIM))
-                            _ALERT_LOG.add("elevated", f"[ENT] H={e:.3f} {fp}")
-                except Exception:
-                    pass
-
-            # IOC hash check
-            if check_ioc:
-                sha = file_sha256(fp, max_bytes=maxb)
-                if sha:
-                    label = _IOC_DB.check_hash(sha)
-                    if label:
-                        ioc_hits += 1
-                        print("\r\033[K  " + color("[IOC]", C.RED + C.BOLD) + "  " +
-                              color(f"{fp[:60]}  [{label}]", C.RED))
-                        _ALERT_LOG.add("critical",
-                            f"[IOC] {fp}  sha256={sha[:16]}  label={label}")
-                        findings.append((fp, f"ioc:{label}"))
-
-            # YARA
-            if use_yara:
-                rules = _YARA.match(fp, maxb)
-                if rules:
-                    yara_hits += 1
-                    print("\r\033[K  " + color("[YARA]", C.RED + C.BOLD) + "  " +
-                          color(f"{fp[:56]}  [{','.join(rules[:3])}]", C.RED))
-                    _ALERT_LOG.add("critical", f"[YARA] {fp}  rules={','.join(rules)}")
-                    findings.append((fp, f"yara:{rules[0]}"))
-
-            if total % 100 == 0:
-                print(f"\r\033[K  {color('[*]', C.CYAN)}  "
-                      f"Scanned {color(str(total), C.WHITE)} files…",
-                      end="", flush=True)
-
-    print()
-    if quarantine and findings:
-        seen: Set[str] = set()
-        for fp, why in findings:
-            if fp in seen:
-                continue
-            seen.add(fp)
-            if quarantine.quarantine(fp, reason=why):
-                q_count += 1
-    section("Scan Summary")
-    row("Total files",      total)
-    row("Entropy checked",  checked)
-    row("Susp extensions",  susp_ext,  val_color=C.RED    if susp_ext  else C.GREEN)
-    row("High entropy",     hi_ent,    val_color=C.ORANGE if hi_ent    else C.GREEN)
-    row("Ransom notes",     note_hits, val_color=C.MAGENTA if note_hits else C.GREEN)
-    row("IOC hash hits",    ioc_hits,  val_color=C.RED    if ioc_hits  else C.GREEN)
-    if use_yara:
-        row("YARA hits",    yara_hits, val_color=C.RED    if yara_hits else C.GREEN)
+    res = show_scan(path, ent_t, check_ioc, use_yara)
     if do_quar:
-        row("Quarantined",  q_count,   val_color=C.YELLOW if q_count   else C.GREEN)
+        _quarantine_found(res)
+    if not res["files"]:
+        return
+    export = _prompt_choice("Report", ["J=JSON", "H=HTML", "N=No"], "N")
+    if export in ("J", "H"):
+        name = free_name(cfg.output_dir, "oblivion_scan", ".json" if export == "J" else ".html")
+        write_private(name, as_json(res) if export == "J" else scan_page(res))
+        ok(f"Report saved: {name}")
 
-    total_threats = susp_ext + hi_ent + note_hits + ioc_hits + yara_hits
+def show_scan(path: str, ent_t: float, check_ioc: bool, use_yara: bool) -> Dict[str, Any]:
+    """Scan and print"""
+    path = os.path.abspath(path)
+    nfo(f"Scanning: {plain(path)}")
+    nfo(f"Entropy threshold: {ent_t}  |  IOC check: {check_ioc}  |  YARA: {use_yara}")
     print()
-    if total_threats == 0:
-        ok("No suspicious files found — system appears clean.")
+    tags = {"ext": ("[EXT]", C.RED + C.BOLD, "critical"), "note": ("[NOTE]", C.MAGENTA + C.BOLD, "critical"),
+            "ioc": ("[IOC]", C.RED + C.BOLD, "critical"), "yara": ("[YARA]", C.RED + C.BOLD, "critical"),
+            "entropy": ("[ENT]", C.ORANGE, "elevated")}
+    seen = {"entropy": 0}
+
+    def found(kind: str, fp: str, detail: str) -> None:
+        tag, clr, level = tags[kind]
+        _ALERT_LOG.add(level, f"{tag} {fp}  {detail}", skip_rate=True)
+        if kind == "entropy":
+            seen["entropy"] += 1
+            if seen["entropy"] > SHOWN_ENTROPY:
+                return
+        print(new_line() + "  " + color(tag, clr) + "  " + color(plain(fp), C.WHITE) + color(f"  [{plain(detail)}]", C.DIM))
+
+    res = scan_folder(path, ent_t, check_ioc, use_yara, found,
+                      lambda n: progress(f"Scanned {n} files…") if n % 100 == 0 else None)
+    print(new_line())
+    if seen["entropy"] > SHOWN_ENTROPY:
+        nfo(f"{seen['entropy'] - SHOWN_ENTROPY} more [ENT] files are in the threat log and in the report.")
+    section("Scan Summary")
+    row("Total files", res["files"])
+    row("Entropy checked", res["entropy_checked"])
+    for kind, name in KINDS.items():
+        if kind != "yara" or use_yara:
+            n = count(res, kind)
+            row(name, n, val_color=(tags[kind][1] if n else C.GREEN))
+    for name, value in (("Accepted", len(res["accepted"])), ("Excluded by settings", res["excluded"]),
+                        (f"Above {_CFG.max_hash_mb} MB, no hash", res["too_large"]), ("Rules failed", len(res["rules_failed"])),
+                        ("Not readable", len(res["unread"]))):
+        if value:
+            row(name, value, val_color=C.YELLOW)
+    print()
+    if res["indicators"]:
+        alert_print(scan_verdict(res))
+    elif not res["files"] or res["unread"] or res["entropy_only"]:
+        warn(scan_verdict(res))
     else:
-        alert_print(f"Detected {total_threats} threat indicator(s)! "
-                    f"Review findings and consider quarantine.")
+        ok(scan_verdict(res))
+    return res
+
+def _quarantine_found(res: Dict[str, Any]) -> None:
+    quarantine, moved = _get_quarantine(), 0
+    for f in res["findings"]:
+        why = [f"{h['kind']}:{h['detail']}" for h in f["hits"] if h["kind"] in ("ext", "ioc", "yara")]
+        if not why:
+            continue
+        refused = quarantine.check_safe(f["file"])
+        if refused:
+            warn(f"Not moved: {plain(f['file'])} ({refused})")
+        elif quarantine.quarantine(f["file"], reason=", ".join(why)):
+            moved += 1
+        else:
+            warn(f"Not moved: {plain(f['file'])} (see the threat log)")
+    row("Quarantined", moved, val_color=C.YELLOW if moved else C.GREEN)

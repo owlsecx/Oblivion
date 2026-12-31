@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
+from .engine import warn
+from .engine import plain
+from .engine import regular_files
 import os
 from typing import List, Tuple
 
@@ -26,30 +25,28 @@ def entropy_check():
     ent_t = _prompt_float("Entropy threshold", cfg.entropy_threshold)
     limit = _prompt_int("Max files to check", 500, lo=1, hi=100_000)
 
+    unread: List[str] = []
     paths: List[str] = []
     if os.path.isfile(src):
         paths = [src]
     elif os.path.isdir(src):
-        for root, _, files in os.walk(src):
-            for f in files:
-                fp = os.path.join(root, f)
-                if get_ext(fp) not in NOISY_EXT and not cfg.is_excluded(fp):
-                    paths.append(fp)
+        paths = [fp for fp, _ in regular_files(src, unread) if get_ext(fp) not in NOISY_EXT and not cfg.is_excluded(fp)]
     else:
-        err("Path not found."); return
+        err("No such file or folder."); return
 
     nfo(f"Checking {min(len(paths), limit)} of {len(paths)} file(s)…")
     section("Results  (sorted by entropy desc)")
 
     results: List[Tuple[float, str]] = []
+    small = 0
     for fp in paths[:limit]:
-        try:
-            if os.path.getsize(fp) < 512:
-                continue
-        except Exception:
-            continue
         e = file_entropy(fp, cfg.sample_bytes)
-        results.append((e, fp))
+        if e is None:
+            unread.append(fp)
+        elif os.path.getsize(fp) < 512:
+            small += 1
+        else:
+            results.append((e, fp))
 
     results.sort(reverse=True)
 
@@ -68,7 +65,7 @@ def entropy_check():
                 flag = color("  ◀ HIGH", C.RED + C.BOLD)
         print("  " + color("│", C.YELLOW) + "  " +
               color(f"H={e:.4f}", ec) + flag + "  " +
-              color(os.path.basename(fp)[:52], C.DIM))
+              color(plain(fp), C.DIM))
     for e, fp in results:
         if e >= ent_t:
             if header_matches_ext(fp):
@@ -82,7 +79,13 @@ def entropy_check():
             "extension (zip/jpg/…) and are not counted.")
 
     print()
-    if hi_count:
+    if small:
+        nfo(f"{small} file(s) below 512 bytes: too small for a statement.")
+    if unread:
+        warn(f"{len(unread)} place(s) could not be read.")
+    if not results:
+        warn("Nothing was measured.")
+    elif hi_count:
         alert_print(f"{hi_count} file(s) above entropy threshold {ent_t}")
         _ALERT_LOG.add("elevated",
             f"Entropy check: {hi_count} files above H≥{ent_t} in {src}")

@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
 import os
 import shutil
 import subprocess
@@ -11,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import List, Tuple
 
-from . import __version__
+from .identity import __version__
 from .engine import is_root
 from .engine import _CFG
 
@@ -27,7 +23,7 @@ After=local-fs.target
 [Service]
 Type=simple
 Environment=HOME={home}
-ExecStart={execstart} --daemon
+{extra}ExecStart={execstart} --daemon
 Restart=on-failure
 RestartSec=10
 KillSignal=SIGTERM
@@ -46,20 +42,33 @@ def _self_command() -> str:
     one-file binary too, where __file__ points into a temp dir)."""
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
+    if __package__:
+        return f'"{sys.executable}" -m {__package__}'
     return f'"{sys.executable}" "{os.path.abspath(__file__)}"'
+
+def _package_path() -> str:
+    """Where the package lies, if it was started from its folder and not installed."""
+    if getattr(sys, "frozen", False) or not __package__:
+        return ""
+    return f'Environment="PYTHONPATH={os.path.dirname(os.path.dirname(os.path.abspath(__file__)))}"\n'
 
 
 def generate_service_file() -> str:
     return SERVICE_TEMPLATE.format(
         version=__version__,
-        execstart=_self_command(),
+        execstart=_self_command().replace("%", "%%"),
+        extra=_package_path().replace("%", "%%"),
         home=str(Path.home()),
     )
 
 
 def _run(cmd: List[str]) -> Tuple[int, str]:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        # a packaged program carries its own libraries, which systemctl must not load
+        env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+        if "LD_LIBRARY_PATH_ORIG" in env:
+            env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, env=env)
         return r.returncode, (r.stdout + r.stderr).strip()
     except FileNotFoundError:
         return 127, f"{cmd[0]} not found"

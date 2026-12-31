@@ -2,18 +2,20 @@ from __future__ import annotations
 
 
 
-import html as _html
 import json
 import logging.handlers
 import os
 import socket
 import threading
+import stat
+import sys
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from . import __version__
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
+from .identity import __author__, __version__, __website__
 
 class AlertLog:
     _RATE_WINDOW = 5   # seconds
@@ -26,13 +28,14 @@ class AlertLog:
         self._rlock   = threading.Lock()
         self._rate: Dict[str, deque] = defaultdict(deque)
         self._syslog_handler: Optional[logging.Handler] = None
-        self._file_logger = self._setup_file_logger()
 
-    def _setup_file_logger(self) -> logging.Logger:
+    @property
+    def _file_logger(self) -> logging.Logger:
+        """The log file is made with the first entry, not when the program is loaded."""
         logger = logging.getLogger("oblivion")
         logger.setLevel(logging.DEBUG)
         logger.propagate = False
-        if not logger.handlers:
+        if not any(not isinstance(h, logging.handlers.SysLogHandler) for h in logger.handlers):
             try:
                 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
                 fh = logging.handlers.RotatingFileHandler(
@@ -41,9 +44,11 @@ class AlertLog:
                 fh.setFormatter(logging.Formatter(
                     "%(asctime)s  %(levelname)-8s  %(message)s"))
                 logger.addHandler(fh)
-            except Exception:
+                os.chmod(LOG_FILE, 0o600)
+            except OSError as exc:
                 # Read-only home etc. — keep running, log in memory only.
                 logger.addHandler(logging.NullHandler())
+                warn(f"No log file: {exc}")
         return logger
 
     def enable_syslog(self):
@@ -71,7 +76,7 @@ class AlertLog:
 
     def _rate_ok(self, msg: str) -> bool:
         """Return True if not rate-limited (thread-safe, self-pruning)."""
-        key = msg[:60]
+        key = msg
         now = time.time()
         with self._rlock:
             if len(self._rate) > 2_000:          # prune stale keys
@@ -88,6 +93,7 @@ class AlertLog:
 
     def add(self, level: str, msg: str, skip_rate: bool = False) -> bool:
         """Record an alert. Returns False if it was rate-limited."""
+        msg = plain(msg)
         if not skip_rate and not self._rate_ok(msg):
             return False
         with self._lock:
@@ -115,52 +121,42 @@ class AlertLog:
             self._entries.clear()
 
     def save_json(self, out_dir: str) -> str:
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, f"oblivion_log_{ts_compact()}.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(self.all(), f, indent=2)
+        path = free_name(out_dir, "oblivion_log", ".json")
+        write_private(path, json.dumps(self.all(), indent=2, ensure_ascii=False))
         return path
 
     def save_html(self, out_dir: str) -> str:
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, f"oblivion_report_{ts_compact()}.html")
-        entries = self.all()
-        level_colors = {
-            "critical": "#e74c3c", "elevated": "#e67e22",
-            "warn": "#f1c40f",     "ok": "#2ecc71",
-            "info": "#3498db",     "dim": "#7f8c8d",
-        }
-        rows = ""
-        for e in entries:
-            lc = level_colors.get(e.get("level","info"), "#ecf0f1")
-            rows += (f"<tr><td style='color:#7f8c8d'>{_html.escape(str(e.get('ts','')))}</td>"
-                     f"<td style='color:{lc};font-weight:bold'>"
-                     f"{_html.escape(str(e.get('level','')).upper())}</td>"
-                     f"<td>{_html.escape(str(e.get('msg','')))}</td></tr>\n")
-        html = f"""<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="utf-8">
-<title>Oblivion Report — {now_str()}</title>
-<style>
-  body{{background:#0d1117;color:#c9d1d9;font-family:monospace;padding:24px}}
-  h1{{color:#e74c3c}} h2{{color:#58a6ff}}
-  table{{border-collapse:collapse;width:100%}}
-  th{{background:#161b22;padding:8px;text-align:left;color:#58a6ff}}
-  td{{padding:6px 10px;border-bottom:1px solid #21262d}}
-  tr:hover{{background:#161b22}}
-</style></head>
-<body>
-  <h1>🦉 Oblivion Threat Report</h1>
-  <h2>Generated: {now_str()} &nbsp;|&nbsp; Host: {_html.escape(socket.gethostname())} &nbsp;|&nbsp; Oblivion v{__version__}</h2>
-  <table>
-    <tr><th>Timestamp</th><th>Level</th><th>Message</th></tr>
-    {rows}
-  </table>
-</body></html>"""
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(html)
+        path = free_name(out_dir, "oblivion_report", ".html")
+        write_private(path, log_page(self.all()))
         return path
 
+def free_name(out_dir: str, stem: str, suffix: str) -> str:
+    """Two reports of the same second must not share a file."""
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.join(out_dir, f"{stem}_{ts_compact()}")
+    path, n = base + suffix, 1
+    while os.path.lexists(path):
+        n += 1
+        path = f"{base}_{n}{suffix}"
+    return path
+
+def write_private(path: str, text: str) -> None:
+    """Reports name files and processes: only for the owner."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+        f.write(text)
+
+LEVEL_CHIP = {"critical": "critical", "elevated": "high", "warn": "medium", "ok": "low"}
+
+def log_page(entries: List[Dict]) -> str:
+    """The session as a self-contained page; every text is escaped."""
+    count = Counter(e.get("level", "info") for e in entries)
+    body = html_tiles([(k.capitalize(), count[k], "") for k in ("critical", "elevated", "warn", "info")])
+    rows = [[e.get("ts", ""), (html_chip(str(e.get("level", "")).upper(), LEVEL_CHIP.get(e.get("level"), "info")), ""), e.get("msg", "")]
+            for e in entries]
+    body += "<h2>Threat log</h2>" + (html_search("Filter by file, process or level…") + html_table(["Time", "Level", "Message"], rows, True) if rows else "<p>empty</p>")
+    return html_page("Oblivion", __version__, f"{__author__} · {__website__}", "Threat report",
+                     [("Host", socket.gethostname()), ("Generated", now_str())], body)
 
 _ALERT_LOG = AlertLog()
 
@@ -176,6 +172,7 @@ try:
     import psutil
     HAVE_PSUTIL = True
 except ImportError:
+    psutil = None
     HAVE_PSUTIL = False
 
 
@@ -234,6 +231,32 @@ def _atomic_write_json(path: Path, data: Any, mode: int = 0o600):
             pass
 
 
+def set_aside(path: Path, why: Exception) -> str:
+    """A state file that cannot be read is kept, the next save would overwrite it."""
+    if isinstance(why, OSError):
+        return f"{path}: {why}"
+    kept = path.with_name(f"{path.name}.{ts_compact()}.broken")
+    try:
+        os.replace(path, kept)
+    except OSError as exc:
+        return f"{path}: {why}; {exc}"
+    return f"{path}: {why}; kept as {kept.name}"
+
+def regular_files(top: str, unread: List[str], follow: bool = False):
+    """Every ordinary file below top. A pipe or device would block or never end."""
+    for root, _, files in os.walk(top, onerror=lambda e: unread.append(f"{e.filename}: {e.strerror}")):
+        for name in files:
+            fp = os.path.join(root, name)
+            try:
+                st = os.stat(fp) if follow else os.lstat(fp)
+            except OSError as exc:
+                if os.path.islink(fp) or not os.path.lexists(fp):
+                    continue
+                unread.append(f"{fp}: {exc.strerror}")
+                continue
+            if stat.S_ISREG(st.st_mode):
+                yield fp, st
+
 def _path_within(path: str, root: str) -> bool:
     """True if *path* is *root* or lies beneath it (no '/home/ab' vs
     '/home/a' prefix confusion)."""
@@ -281,8 +304,24 @@ class C:
 _ANSI_STRIP = re.compile(r'\033\[[0-9;]*m')
 
 
+_TTY = sys.stdout.isatty()
+
+_ON = _TTY and not os.environ.get("NO_COLOR")
+
 def color(text: str, clr: str) -> str:
-    return clr + str(text) + C.RESET
+    return clr + str(text) + C.RESET if _ON else str(text)
+
+def plain(text: Any) -> str:
+    """Names of files and processes may hold characters that change the terminal."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(text))
+
+def new_line() -> str:
+    """Takes the place of a progress line."""
+    return "\r\033[K" if _TTY else ""
+
+def progress(msg: str) -> None:
+    if _TTY:
+        print(f"\r\033[K  {color('[*]', C.CYAN)}  {msg}", end="", flush=True)
 
 
 def strip_ansi(s: str) -> str:
@@ -323,8 +362,7 @@ def show_help():
     sections = [
         ("DESCRIPTION", [
             "Real-time ransomware behavior detection & response.",
-            "Requires: pip install watchdog psutil",
-            "Optional: pip install yara-python",
+            "Needs watchdog and psutil; YARA rules need yara-python.",
         ]),
         ("MODULES", [
             color("[1]", C.RED)     + " Live Guard       — real-time watchdog monitor",
@@ -341,7 +379,7 @@ def show_help():
         ]),
         ("DETECTION LOGIC  (2-of-3 flags trigger)", [
             color("Behavior  ", C.YELLOW) + "burst events + unique files ≥ threshold",
-            color("Entropy   ", C.ORANGE) + "≥N files with H ≥ cutoff & bad magic",
+            color("Entropy   ", C.ORANGE) + "≥N files with H ≥ cutoff, unknown header",
             color("Indicator ", C.RED)    + "≥10 susp-ext/IOC/YARA hits or ≥3 notes",
         ]),
         ("RESPONSE  (default: monitor-only / dry-run)", [
@@ -357,8 +395,16 @@ def show_help():
             color("SAFE      ", C.GREEN)            + "score = 0   → no threat detected",
         ]),
         ("COMMAND LINE", [
-            "--daemon     headless guard (systemd)",
-            "--version    print version and exit",
+            "--scan DIR            check a folder once",
+            "  --yara RULES        with these rules",
+            "  --no-hash           without the hash list",
+            "--baseline DIR        remember a folder (SHA-256)",
+            "--verify DIR          compare it with that",
+            "  --html F, --json F  report of --scan or --verify",
+            "--accept FILE --reason TEXT   known and fine as it is",
+            "--daemon              headless guard (systemd)",
+            "--version, --help",
+            "Exit: 0 fine, 3 found, 1 failed, 2 wrong option",
         ]),
         ("CONFIG PERSISTENCE", [
             f"Dir : {CONFIG_DIR}",
@@ -382,13 +428,14 @@ def show_help():
 
 
 def clear():
-    os.system("cls" if os.name == "nt" else "clear")
+    if _TTY:
+        print("\033[H\033[2J", end="", flush=True)
 
 
 def pause():
     try:
         input(color("\n  [↩] Press Enter to continue...", C.YELLOW))
-    except (EOFError, KeyboardInterrupt):
+    except KeyboardInterrupt:
         print()
 
 
@@ -453,11 +500,8 @@ def human_size(n: int) -> str:
 
 def _prompt(label: str, default: str = "") -> str:
     hint = f" [{default}]" if default else ""
-    try:
-        val = input(color("  [»] ", C.YELLOW) +
-                    color(f"{label}{hint}: ", C.WHITE)).strip()
-    except (EOFError, KeyboardInterrupt):
-        return default
+    val = input(color("  [»] ", C.YELLOW) +
+                color(f"{label}{hint}: ", C.WHITE)).strip()
     return val if val else default
 
 
@@ -481,11 +525,8 @@ def _prompt_float(label: str, default: float,
 
 def _prompt_bool(label: str, default: bool = False) -> bool:
     d   = "Y/n" if default else "y/N"
-    try:
-        raw = input(color("  [»] ", C.YELLOW) +
-                    color(f"{label} [{d}]: ", C.WHITE)).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return default
+    raw = input(color("  [»] ", C.YELLOW) +
+                color(f"{label} [{d}]: ", C.WHITE)).strip().lower()
     if not raw:
         return default
     return raw in ("y", "yes", "1", "true")
@@ -503,36 +544,22 @@ def _prompt_choice(label: str, choices: List[str],
         keys[c.upper()] = k
         if "=" in c:
             keys[c.split("=", 1)[1].strip().upper()] = k
-    try:
-        raw = input(color("  [»] ", C.YELLOW) +
-                    color(f"{label} [{opts}]: ", C.WHITE)).strip().upper()
-    except (EOFError, KeyboardInterrupt):
-        return default.upper()
+    raw = input(color("  [»] ", C.YELLOW) +
+                color(f"{label} [{opts}]: ", C.WHITE)).strip().upper()
     return keys.get(raw, default.upper())
 
 
 def _confirm_typed(action: str, word: str = "YES") -> bool:
     """Strong confirmation for destructive actions: user must type *word*."""
-    try:
-        raw = input(color("  [!] ", C.RED + C.BOLD) +
-                    color(f"{action} — type {word} to confirm: ", C.YELLOW)).strip()
-    except (EOFError, KeyboardInterrupt):
-        print()
-        return False
+    raw = input(color("  [!] ", C.RED + C.BOLD) +
+                color(f"{action} — type {word} to confirm: ", C.YELLOW)).strip()
     if raw == word:
         return True
     nfo("Not confirmed — aborted.")
     return False
 
 
-def set_no_color(flag: bool = True) -> None:
-    global _NO_COLOR
-    _NO_COLOR = flag
-
-
-
-
-
+import copy
 import fnmatch
 from typing import Dict, List
 
@@ -566,10 +593,11 @@ class OblivionConfig:
         "ioc_check_enabled":  (bool,  True),
         "net_monitor_enabled":(bool,  False),
         "ransom_note_detect": (bool,  True),
+        "accepted":           (dict,  {}),      # path → sha256, reason, date
     }
 
     def __init__(self):
-        import copy
+        self.problems: List[str] = []
         for attr, (typ, default) in self._FIELDS.items():
             setattr(self, attr, copy.deepcopy(default))
 
@@ -618,21 +646,33 @@ class OblivionConfig:
                     val = d[attr]
                     # Basic type coercion
                     if typ == bool and not isinstance(val, bool):
+                        if str(val).lower() not in ("true", "1", "yes", "false", "0", "no"):
+                            raise ValueError("true or false is expected")
                         val = str(val).lower() in ("true", "1", "yes")
                     elif typ in (int, float) and (
                             isinstance(val, bool) or not isinstance(val, typ)):
                         val = typ(val)
                     elif typ == list:
                         if not isinstance(val, list):
-                            continue
+                            raise ValueError("a list is expected")
                         val = [str(v) for v in val if str(v).strip()]
+                    elif typ == dict:
+                        if not isinstance(val, dict) or not all(isinstance(v, dict) for v in val.values()):
+                            raise ValueError("an object is expected")
                     elif typ == str:
                         val = str(val)
                     setattr(self, attr, val)
-                except Exception:
-                    pass
+                except (ValueError, TypeError) as exc:
+                    self.problems.append(f"{attr}: {exc} — default used")
+        self.problems += [f"unknown setting: {k}" for k in d if k not in self._FIELDS]
         if self.kill_action not in ("suspend", "terminate"):
+            self.problems.append(f"kill_action: {self.kill_action} is unknown — suspend used")
             self.kill_action = "suspend"
+
+    def is_accepted(self, path: str) -> bool:
+        """Accepted files count as such only while their content stays the same."""
+        entry = self.accepted.get(os.path.abspath(path))
+        return bool(entry) and file_sha256(path) == entry.get("sha256")
 
     def save(self):
         _atomic_write_json(CONFIG_FILE, self.to_dict())
@@ -642,10 +682,14 @@ class OblivionConfig:
             return False
         try:
             with open(CONFIG_FILE, encoding="utf-8") as f:
-                self.from_dict(json.load(f))
-            return True
-        except Exception:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("an object with settings is expected")
+        except (OSError, ValueError) as exc:
+            self.problems.append(f"settings not read, defaults used: {set_aside(CONFIG_FILE, exc)}")
             return False
+        self.from_dict(data)
+        return True
 
     def validate(self) -> List[str]:
         issues = []
@@ -658,6 +702,9 @@ class OblivionConfig:
             issues.append("burst_threshold must be ≥ 1")
         if self.behavior_window < 1:
             issues.append("behavior_window must be ≥ 1")
+        for name in ("unique_threshold", "high_ent_trigger", "sample_bytes", "max_entropy_check", "max_hash_mb"):
+            if getattr(self, name) < 1:
+                issues.append(f"{name} must be ≥ 1")
         if self.analyzer_interval <= 0:
             issues.append("analyzer_interval must be > 0")
         if self.kill_action not in ("suspend", "terminate"):
@@ -710,7 +757,11 @@ MAGIC_SIGNATURES: Dict[str, Tuple[bytes, ...]] = {
     ".mp3": (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"),
     ".ogg": (b"OggS",), ".flac": (b"fLaC",), ".mkv": (b"\x1a\x45\xdf\xa3",),
     ".webm": (b"\x1a\x45\xdf\xa3",), ".deb": (b"!<arch>",),
-    ".rpm": (b"\xed\xab\xee\xdb",), ".iso": (b"\x00", b"CD001"),
+    ".rpm": (b"\xed\xab\xee\xdb",), ".woff": (b"wOFF",), ".woff2": (b"wOF2",),
+    ".oga": (b"OggS",), ".ott": (b"PK\x03\x04",), ".ots": (b"PK\x03\x04",),
+    ".otp": (b"PK\x03\x04",), ".npz": (b"PK\x03\x04",), ".whl": (b"PK\x03\x04",),
+    ".otf": (b"OTTO",), ".ttc": (b"ttcf",), ".pfb": (b"\x80\x01",), ".t1": (b"\x80\x01",),
+    ".pack": (b"PACK",), ".lz4": (b"\x04\x22\x4d\x18",), ".squashfs": (b"hsqs",),
 }
 
 
@@ -731,10 +782,13 @@ PROTECTED_PROCS: Set[str] = {
 
 KILL_KEYWORDS: List[str] = [
     "ransom", "encrypt", "locker", "crypt",
-    "wanna", "wcry", "ryuk", "maze", "conti",
-    "blackcat", "alphv", "lockbit", "hive",
-    "revil", "sodinokibi", "darkside", "clop",
+    "wanna", "wcry", "ryuk",
+    "blackcat", "alphv", "lockbit",
+    "sodinokibi", "darkside",
 ]
+
+# parts of ordinary words ("archive", "continue"): only as a word of their own
+KILL_WORDS = re.compile(r"(?<![a-z])(?:maze|conti|hive|revil|clop)(?![a-z])")
 
 
 SUSPICIOUS_PORTS: Set[int] = {
@@ -744,20 +798,17 @@ SUSPICIOUS_PORTS: Set[int] = {
 }
 
 
-SUSPICIOUS_NET_KEYWORDS: List[str] = [
-    "onion", "tor2web", ".bit", "pastebin",
-]
-
-
 RANSOM_NOTE_NAMES: List[str] = [
     "READ_ME", "HOW_TO_DECRYPT", "DECRYPT_INSTRUCTIONS",
-    "YOUR_FILES_ARE_ENCRYPTED", "RECOVERY", "RESTORE",
-    "!!!HELP_FILES!!!", "HELP_DECRYPT", "_HELP_RECOVER",
-    "HOW_TO_RECOVER", "HOW_DECRYPT", "DECRYPT_MY_FILES",
+    "YOUR_FILES_ARE_ENCRYPTED",
+    "HELP_FILES", "HELP_DECRYPT", "HELP_RECOVER", "HELP_RESTORE",
+    "HOW_TO_RECOVER", "HOW_TO_RESTORE", "HOW_DECRYPT", "DECRYPT_MY_FILES",
+    "RESTORE_MY_FILES", "RESTORE_FILES", "RESTORE_YOUR_FILES", "RECOVER_FILES",
+    "RECOVERY_INSTRUCTIONS", "RECOVER_YOUR_FILES", "FILES_ENCRYPTED",
 ]
 
-
-
+# what a note can be read with; "restore.py" is none
+RANSOM_NOTE_EXT: Set[str] = {"", ".txt", ".html", ".htm", ".hta", ".rtf", ".url", ".bmp", ".png", ".jpg", ".jpeg", ".pdf"}
 
 import hashlib
 import math
@@ -778,20 +829,37 @@ def shannon_entropy(data: bytes) -> float:
     return ent
 
 
-def file_entropy(path: str, sample: int = 65_536) -> float:
+def file_entropy(path: str, sample: int = 65_536) -> Optional[float]:
+    """None if the file cannot be read."""
     try:
         with open(path, "rb") as f:
             return shannon_entropy(f.read(sample))
-    except Exception:
-        return 0.0
+    except OSError:
+        return None
+
+def is_text(path: str) -> bool:
+    """Readable text or empty: an extension like .enc is then no sign of encryption
+    (font and character tables use it too)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(4096)
+    except OSError:
+        return False
+    if data.startswith((b"U2FsdGVkX1", b"-----BEGIN")):       # encrypted, written as text
+        return False
+    if b"\0" in data:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return exc.start >= len(data) - 3 and len(data) == 4096
+    return True
 
 
 def header_matches_ext(path: str, head: Optional[bytes] = None) -> bool:
     """True if the file header is a valid signature for its extension
     (i.e. naturally compressed media/archive, NOT encrypted)."""
     ext = get_ext(path)
-    if ext not in MAGIC_SIGNATURES and ext not in FTYP_EXT:
-        return False
     if head is None:
         try:
             with open(path, "rb") as f:
@@ -800,18 +868,20 @@ def header_matches_ext(path: str, head: Optional[bytes] = None) -> bool:
             return False
     if ext in FTYP_EXT:
         return len(head) >= 8 and head[4:8] == b"ftyp"
+    if ext not in MAGIC_SIGNATURES:             # no known type: any known header will do
+        return head[4:8] == b"ftyp" or any(head.startswith(sig) for sigs in MAGIC_SIGNATURES.values() for sig in sigs if len(sig) > 2)
     return any(head.startswith(sig) for sig in MAGIC_SIGNATURES[ext])
 
 
 def file_entropy_suspicious(path: str, threshold: float,
                             sample: int = 65_536) -> Tuple[bool, float]:
-    """Return (is_suspicious, entropy). High entropy only counts when the
+    """Return (is_suspicious, entropy), entropy -1 if it cannot be read. High entropy only counts when the
     header does not match a known compressed format for the extension."""
     try:
         with open(path, "rb") as f:
             data = f.read(sample)
-    except Exception:
-        return False, 0.0
+    except OSError:
+        return False, -1.0
     ent = shannon_entropy(data)
     if ent < threshold:
         return False, ent
@@ -872,6 +942,8 @@ class GuardEngine:
         # every analyzer tick.
         self._ent_cache:  Dict[str, Tuple[int, int, bool]] = {}
         self._hash_cache: Dict[str, Tuple[int, int, bool]] = {}
+        self._text_cache: Dict[str, Tuple[int, int, bool]] = {}
+        self._named: Set[str] = set()      # reported by name already
         self.stats: Dict[str, Any] = {
             "events": 0, "unique": 0, "hi_ent": 0,
             "susp_ext": 0, "ransom_notes": 0, "ioc": 0,
@@ -890,6 +962,7 @@ class GuardEngine:
             return                       # rate-limited: don't flood the TTY
         if not self.echo:
             return
+        msg = plain(msg)
         ts  = datetime.now().strftime("%H:%M:%S")
         lc  = {
             "ok":       C.GREEN,
@@ -899,8 +972,8 @@ class GuardEngine:
             "critical": C.RED + C.BOLD,
             "dim":      C.DIM,
         }.get(level, C.WHITE)
-        print(f"\r\033[K  {color(f'[{ts}]', C.DIM)}  "
-              f"{color(msg[:100], lc)}", flush=True)
+        print(f"{new_line()}  {color(f'[{ts}]', C.DIM)}  "
+              f"{color(msg, lc)}", flush=True)
 
     def start(self) -> bool:
         if self.running:
@@ -908,6 +981,7 @@ class GuardEngine:
         if not HAVE_WATCHDOG:
             err("watchdog not installed — pip install watchdog")
             return False
+        self._named.clear()
 
         issues = self.cfg.validate()
         for iss in issues:
@@ -1008,8 +1082,35 @@ class GuardEngine:
                                           self.cfg.sample_bytes)
         if len(self._ent_cache) > 50_000:
             self._ent_cache.clear()
+        susp = susp and not self.cfg.is_accepted(p)
         self._ent_cache[p] = (sig[0], sig[1], susp)
         return susp
+
+    def _is_encrypted_name(self, p: str) -> bool:
+        """An extension of ransomware, on a file that is not plain text."""
+        if get_ext(p) not in SUSPICIOUS_EXT:
+            return False
+        sig = self._sig(p)
+        if sig is None:
+            return True                    # gone again
+        c = self._text_cache.get(p)
+        if not (c and c[:2] == sig):
+            if len(self._text_cache) > 50_000:
+                self._text_cache.clear()
+            c = self._text_cache[p] = (sig[0], sig[1], is_text(p) or self.cfg.is_accepted(p))
+        return not c[2]
+
+    @staticmethod
+    def _fresh(cache: Dict[str, Tuple[int, int, bool]], p: str, sig) -> bool:
+        c = cache.get(p)
+        return not (c and c[:2] == sig)
+
+    def _name_once(self, p: str, text: str) -> None:
+        if p not in self._named:
+            if len(self._named) > 50_000:
+                self._named.clear()
+            self._named.add(p)
+            self._log(text, "critical")
 
     def _is_ioc(self, p: str) -> bool:
         sig = self._sig(p)
@@ -1020,6 +1121,8 @@ class GuardEngine:
             return c[2]
         maxb = self.cfg.max_hash_mb * 1_048_576
         hit = False
+        if sig[1] > maxb:
+            self._log(f"not checked against hashes and rules, above {self.cfg.max_hash_mb} MB: {p}", "warn")
         sha = file_sha256(p, max_bytes=maxb) if self.cfg.ioc_check_enabled else None
         if sha:
             label = _IOC_DB.check_hash(sha)
@@ -1074,8 +1177,13 @@ class GuardEngine:
         live_files = [p for p in uniq_files if os.path.isfile(p)]
         ev_count = len(ev_snapshot)
 
-        hi_ent = checked = 0
-        for p in live_files[:cfg.max_entropy_check]:
+        hi_ent = checked = fresh = 0
+        for p in live_files:
+            # the limit is for files read in one turn; the others follow in the next
+            if self._fresh(self._ent_cache, p, self._sig(p)):
+                fresh += 1
+                if fresh > cfg.max_entropy_check:
+                    continue
             v = self._is_hi_entropy(p)
             if v is None:
                 continue
@@ -1083,14 +1191,21 @@ class GuardEngine:
             if v:
                 hi_ent += 1
 
-        susp_hits = sum(1 for p in uniq_files if get_ext(p) in SUSPICIOUS_EXT)
+        encrypted = [p for p in uniq_files if self._is_encrypted_name(p)]
+        susp_hits = len(encrypted)
+        for p in encrypted:
+            self._name_once(p, f"SUSPICIOUS EXT: {p}")
         ransom_notes = (sum(1 for p in uniq_files
                             if _IOC_DB.check_path(p) is not None)
                         if cfg.ransom_note_detect else 0)
 
-        ioc_hits = 0
-        if cfg.ioc_check_enabled or _YARA.ready:
-            for p in live_files[:50]:
+        ioc_hits = fresh = 0
+        if cfg.ioc_check_enabled and _IOC_DB.stats()[0] or _YARA.ready:
+            for p in live_files:
+                if self._fresh(self._hash_cache, p, self._sig(p)):
+                    fresh += 1
+                    if fresh > 50:
+                        continue
                 if self._is_ioc(p):
                     ioc_hits += 1
 
@@ -1146,7 +1261,13 @@ class GuardEngine:
         if files is None:
             with self._lock:
                 files = {p for _, _, p in self.recent_events}
-        culprits = find_write_culprits(files) if HAVE_PSUTIL else {}
+        culprits: Dict[int, Tuple[str, List[str], bool]] = {}
+        for _ in range(8 if HAVE_PSUTIL else 0):
+            # it goes on to the next file meanwhile, so look at the newest events too
+            culprits = find_write_culprits(files | {p for _, _, p in list(self.event_queue.queue)})
+            if any(exact for _, _, exact in culprits.values()):
+                break
+            time.sleep(0.05)
         if not HAVE_PSUTIL:
             self._log("psutil not installed — cannot attribute/contain processes.", "warn")
         if not culprits:
@@ -1177,7 +1298,7 @@ class GuardEngine:
         if automatic and self.cfg.auto_quarantine:
             q = _get_quarantine()
             targets = [fp for fp in files if os.path.isfile(fp) and
-                       (get_ext(fp) in SUSPICIOUS_EXT or
+                       (self._is_encrypted_name(fp) or
                         self._hash_cache.get(fp, (0, 0, False))[2])]
             if self.cfg.dry_run:
                 if targets:
@@ -1209,6 +1330,7 @@ class IOCDatabase:
         self._lock    = threading.Lock()
         self._hashes: Dict[str, str]  = {}   # sha256 → label
         self._patterns: List[str]     = []   # fnmatch patterns
+        self.error = ""
         self.load()
 
     def add_hash(self, sha256: str, label: str = ""):
@@ -1242,8 +1364,10 @@ class IOCDatabase:
             for pat in self._patterns:
                 if fnmatch.fnmatch(name, pat.upper()):
                     return pat
+        if get_ext(path) in RANSOM_NOTE_EXT:
+            words = re.sub(r"[\W_]+", "_", name)
             for rnn in RANSOM_NOTE_NAMES:
-                if rnn in name:
+                if re.search(rf"(?<![A-Z0-9]){rnn}(?![A-Z0-9])", words):
                     return f"ransom-note:{rnn}"
         return None
 
@@ -1278,8 +1402,8 @@ class IOCDatabase:
                                 for k, v in hashes.items()
                                 if SHA256_RE.match(str(k))}
                 self._patterns = [str(p) for p in pats if str(p).strip()]
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError) as exc:
+            self.error = f"hash list not read: {set_aside(IOC_FILE, exc)}"
 
     def import_file(self, path: str) -> Tuple[int, int]:
         """Import hashes from a text/CSV file (one per line, optional
@@ -1314,6 +1438,7 @@ class YaraEngine:
         self._rules = None
         self._src   = ""
         self.error  = ""
+        self.failed: Dict[str, str] = {}      # files the rules could not be run on
 
     def load(self, path: str) -> bool:
         self.error = ""
@@ -1360,7 +1485,9 @@ class YaraEngine:
             if os.path.getsize(path) > max_bytes:
                 return []
             return [m.rule for m in rules.match(path, timeout=10)]
-        except Exception:
+        except Exception as exc:
+            if len(self.failed) < 10_000:
+                self.failed[path] = str(exc)
             return []
 
 
@@ -1383,7 +1510,7 @@ def scan_network() -> Dict[str, Any]:
         return result
     try:
         conns = psutil.net_connections(kind="inet")
-    except psutil.AccessDenied:
+    except (psutil.AccessDenied, PermissionError):
         result["error"] = "access denied — run as root to see all connections"
         return result
     except Exception as exc:
@@ -1414,7 +1541,8 @@ def scan_network() -> Dict[str, Any]:
                 "rip":    raddr.ip,
                 "rport":  raddr.port,
             }
-            result["all_foreign"].append(entry)
+            if not (raddr.ip.startswith("127.") or raddr.ip in ("::1", "::ffff:127.0.0.1")):
+                result["all_foreign"].append(entry)
             if raddr.port in SUSPICIOUS_PORTS or (
                     c.laddr and c.laddr.port in SUSPICIOUS_PORTS):
                 result["suspicious_ports"].append(entry)
@@ -1433,6 +1561,13 @@ def scan_network() -> Dict[str, Any]:
 
 _ENGINE: Optional[GuardEngine] = None
 
+
+def _running_engine() -> Optional[GuardEngine]:
+    return _ENGINE
+
+def _set_engine(new: Optional[GuardEngine]) -> None:
+    global _ENGINE
+    _ENGINE = new
 
 def _get_engine() -> GuardEngine:
     global _ENGINE
@@ -1471,7 +1606,7 @@ def proc_protection_reason(proc) -> Optional[str]:
             return f"protected system process ({name})"
         if _CFG.is_whitelisted_proc(name):
             return "whitelisted by user"
-        if proc.ppid() == 2:
+        if proc.ppid() == 2 and not proc.cmdline():
             return "kernel thread"
     except psutil.NoSuchProcess:
         return "process exited"
@@ -1565,7 +1700,7 @@ def keyword_suspects() -> List[Tuple[int, str, str]]:
         try:
             name = (proc.info.get("name") or "")
             nl = name.lower()
-            if any(k in nl for k in KILL_KEYWORDS) and not _CFG.is_whitelisted_proc(nl):
+            if (any(k in nl for k in KILL_KEYWORDS) or KILL_WORDS.search(nl)) and not _CFG.is_whitelisted_proc(nl):
                 out.append((proc.pid, name, proc_protection_reason(proc) or ""))
         except Exception:
             continue
@@ -1610,8 +1745,9 @@ class QuarantineManager:
                     data = json.load(f)
                 self._manifest = [e for e in data if isinstance(e, dict)
                                   and "original" in e and "quarantine" in e]
-            except Exception:
+            except (OSError, ValueError, TypeError) as exc:
                 self._manifest = []
+                err(f"list of the quarantine not read: {set_aside(self._manifest_path, exc)}")
         for i, e in enumerate(self._manifest):
             e.setdefault("id", f"legacy{i}")
 
@@ -1717,9 +1853,9 @@ class QuarantineManager:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.move(qpath, str(dst))
                 try:
-                    os.chmod(dst, int(entry.get("mode", 0o644)))
                     if is_root() and "uid" in entry:
                         os.chown(dst, int(entry["uid"]), int(entry["gid"]))
+                    os.chmod(dst, int(entry.get("mode", 0o644)))      # last: a new owner clears bits
                 except OSError:
                     pass
                 self._manifest.remove(entry)
@@ -1762,7 +1898,7 @@ _QUARANTINE: Optional[QuarantineManager] = None
 
 def _get_quarantine() -> QuarantineManager:
     global _QUARANTINE
-    if _QUARANTINE is None:
+    if _QUARANTINE is None or _QUARANTINE.qdir != Path(_CFG.quarantine_dir).expanduser().resolve():
         _QUARANTINE = QuarantineManager(_CFG.quarantine_dir)
     return _QUARANTINE
 
@@ -1833,16 +1969,10 @@ class RansomHandler(FileSystemEventHandler if HAVE_WATCHDOG else object):
         except Exception:
             self._engine.dropped += 1   # queue full: never block watchdog
             return
-        if ext in SUSPICIOUS_EXT and etype in ("created", "moved_to"):
-            self._engine._log(
-                f"SUSPICIOUS EXT: {os.path.basename(path)}  [{ext}]",
-                "critical")
         if self._cfg.ransom_note_detect and etype in ("created", "moved_to"):
             ioc = _IOC_DB.check_path(path)
             if ioc:
-                self._engine._log(
-                    f"IOC MATCH (path): {os.path.basename(path)}  [{ioc}]",
-                    "critical")
+                self._engine._name_once(path, f"NAME OF A RANSOM NOTE: {path}  [{ioc}]")
 
     def on_modified(self, event):
         if not event.is_directory:

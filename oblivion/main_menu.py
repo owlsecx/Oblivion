@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
 import socket
 from datetime import datetime
 from typing import Optional
@@ -20,7 +16,7 @@ from .live_guard import live_guard
 from .network_monitor import network_monitor
 from .process_manager import process_manager
 from .quarantine_viewer import module_quarantine
-from .settings import _startup, settings
+from .settings import settings
 from .systemd_module import systemd_module
 from .threat_log import threat_log
 from .engine import _get_engine
@@ -33,10 +29,11 @@ def _shutdown(engine: Optional[GuardEngine]):
 
 
 def main_menu():
-    _startup()
-
+    first = True
     while True:
-        clear()
+        if not first:                   # what was said at the start stays readable
+            clear()
+        first = False
         banner()
 
         now_dt  = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -99,8 +96,6 @@ def main_menu():
 
         try:
             choice = input(color("\n  [»] Select option: ", C.YELLOW)).strip().upper()
-        except EOFError:
-            choice = "0"
         except KeyboardInterrupt:
             print()
             choice = "0"
@@ -131,6 +126,8 @@ def main_menu():
             except KeyboardInterrupt:
                 print()
                 warn("Interrupted.")
+            except EOFError:
+                raise
             except Exception as exc:          # a module bug must not kill the guard
                 err(f"Module error: {exc}")
                 _ALERT_LOG.add("warn", f"Module {choice} error: {exc!r}")

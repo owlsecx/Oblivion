@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
+from .engine import plain
 import os
 from pathlib import Path
 from typing import Dict, Optional
@@ -29,11 +26,11 @@ def module_quarantine():
         size_str = human_size(e.get("size", 0))
         present  = os.path.isfile(e.get("quarantine", ""))
         print("  " + color(f"[{i:3d}]", C.YELLOW) + "  " +
-              color(Path(e["original"]).name[:38].ljust(40), C.WHITE if present else C.RED) +
+              color(plain(Path(e["original"]).name)[:38].ljust(40), C.WHITE if present else C.RED) +
               color(size_str.rjust(10), C.DIM) +
               color(f"  {e.get('ts','?')}", C.DIM))
         print("  " + color("│", C.DIM) + "      " +
-              color(f"from={e['original'][:56]}", C.DIM))
+              color(f"from={plain(e['original'])}", C.DIM))
         print("  " + color("│", C.DIM) + "      " +
               color(f"reason={e.get('reason','?')}  "
                     f"sha256={str(e.get('sha256','?'))[:16]}…"

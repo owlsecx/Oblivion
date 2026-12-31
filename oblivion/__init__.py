@@ -8,7 +8,6 @@
 # Author  : khaled.s.haddad
 # Website : owlsec.org
 
-__version__ = "1.0"
-__author__ = "khaled.s.haddad"
-__website__ = "owlsec.org"
+from .identity import __author__, __version__, __website__
+
 __license__ = "GPL-3.0"

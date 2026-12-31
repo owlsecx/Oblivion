@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-from . import engine
-
+from .engine import plain
 import os
 import time
 from typing import Any, Dict, Optional
@@ -32,7 +31,7 @@ def process_manager():
         tag = color(f"  [protected: {why}]", C.GREEN) if why else ""
         print("  " + color("[SUS]", C.RED + C.BOLD) + "  " +
               color(f"PID={str(pid).ljust(7)}", C.YELLOW) +
-              color(name[:40], C.RED) + tag)
+              color(plain(name), C.RED) + tag)
     if not suspects:
         ok("No processes match ransomware-family keywords.")
 
@@ -47,7 +46,7 @@ def process_manager():
         section("Suspended (stopped) processes — resumable")
         for pid, name in stopped:
             print("  " + color("│", C.YELLOW) + "  " +
-                  color(f"PID={str(pid).ljust(7)}", C.YELLOW) + color(name, C.WHITE))
+                  color(f"PID={str(pid).ljust(7)}", C.YELLOW) + color(plain(name), C.WHITE))
 
     print()
     action = _prompt_choice("Action",
@@ -65,11 +64,11 @@ def process_manager():
                 err(f"Invalid PID: {tok}")
         if not pids:
             return
-        for pid in pids:
+        for pid in list(pids):
             try:
                 p = psutil.Process(pid)
-                nfo(f"PID {pid}: {p.name()}  user={p.username()}  "
-                    f"cmd={' '.join(p.cmdline())[:60]}")
+                nfo(plain(f"PID {pid}: {p.name()}  user={p.username()}  "
+                          f"cmd={' '.join(p.cmdline())}"))
                 why = proc_protection_reason(p)
                 if why and verb != "resume":
                     warn(f"PID {pid} is protected ({why}) — skipped.")
@@ -93,11 +92,13 @@ def process_manager():
             return
         section("Scanning process executables")
         seen: Dict[str, Optional[str]] = {}
+        hidden = 0
         hits = 0
         maxb = _CFG.max_hash_mb * 1_048_576
         for p in psutil.process_iter(["pid", "name", "exe"]):
             exe = p.info.get("exe")
             if not exe or not os.path.isfile(exe):
+                hidden += p.ppid() != 2 and p.pid != 2        # kernel threads have none
                 continue
             if exe not in seen:
                 label = None
@@ -117,6 +118,8 @@ def process_manager():
             nfo("Use Suspend/Terminate above to contain matching processes.")
         else:
             ok(f"No IOC/YARA matches in {len(seen)} executables.")
+        if hidden:
+            warn(f"{hidden} process(es) not checked: their program cannot be seen by this user or was deleted.")
 
     elif action == "C":
         section("Top 20 by CPU  (sampling 1s)")
@@ -141,6 +144,6 @@ def process_manager():
             cc = C.RED if cpu > 50 else C.YELLOW if cpu > 20 else C.DIM
             print("  " + color("│", C.YELLOW) + "  " +
                   color(str(pid).rjust(7), C.DIM) + "  " +
-                  color(name[:30].ljust(32), C.WHITE) +
+                  color(plain(name)[:30].ljust(32), C.WHITE) +
                   color(f"CPU={cpu:5.1f}%", cc) + "  " +
                   color(f"MEM={mem:4.1f}%", C.DIM))

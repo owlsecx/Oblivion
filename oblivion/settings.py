@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
+from .integrity_baseline import _INTEGRITY
+from .engine import _IOC_DB
+from .engine import _set_engine
 import os
 from typing import List
 
@@ -13,7 +12,7 @@ from .engine import _CFG
 from .engine import GuardEngine
 from .engine import _YARA
 from .engine import _get_engine
-from .engine import QUARANTINE_FORBIDDEN_ROOTS, QuarantineManager
+from .engine import QUARANTINE_FORBIDDEN_ROOTS
 
 def settings():
     clear(); banner()
@@ -53,6 +52,7 @@ def settings():
     row("Exclude patterns",  len(cfg.exclude_patterns))
     row("Whitelist procs",   len(cfg.whitelist_procs))
     row("Whitelist paths",   len(cfg.whitelist_paths))
+    row("Accepted files",    len(cfg.accepted))
 
     print()
     if not _prompt_bool("Edit settings?"):
@@ -138,9 +138,8 @@ def settings():
     cfg.whitelist_paths  = [os.path.abspath(os.path.expanduser(p)) for p in
                             _list_prompt("Whitelist paths", cfg.whitelist_paths)]
 
-    # Rebuild engine & quarantine with new settings
-    engine._ENGINE     = GuardEngine(cfg, _ALERT_LOG)
-    engine._QUARANTINE = QuarantineManager(cfg.quarantine_dir)
+    # Rebuild the engine with new settings; the quarantine follows its folder
+    _set_engine(GuardEngine(cfg, _ALERT_LOG))
 
     try:
         cfg.save()
@@ -156,9 +155,15 @@ def settings():
 def _startup():
     """Load persisted config and apply it to the global services."""
     _CFG.load()
+    for problem in _CFG.problems + [x for x in (_IOC_DB.error, _INTEGRITY.error) if x]:
+        warn(problem)
+        _ALERT_LOG.add("warn", problem)
     _ALERT_LOG.set_limit(_CFG.log_limit)
     if _CFG.syslog_enabled:
         _ALERT_LOG.enable_syslog()
     if _CFG.yara_rules_path and HAVE_YARA:
         if not _YARA.load(_CFG.yara_rules_path):
             _ALERT_LOG.add("warn", f"YARA rules not loaded: {_YARA.error}")
+            warn(f"YARA rules not loaded: {_YARA.error}")
+    elif _CFG.yara_rules_path:
+        warn("YARA rules are set, but yara-python is not installed")

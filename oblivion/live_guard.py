@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from . import engine
-
+from .engine import new_line
+from .engine import plain
 import os
 import time
 from datetime import datetime
@@ -103,7 +103,7 @@ def live_guard():
                     except Exception:
                         pass
                 print(
-                    f"\r  {color(datetime.now().strftime('%H:%M:%S'), C.DIM)}"
+                    f"{new_line()}  {color(datetime.now().strftime('%H:%M:%S'), C.DIM)}"
                     f"  ev={color(str(s['events']).rjust(4),  C.WHITE)}"
                     f"  uq={color(str(s['unique']).rjust(3),  C.CYAN)}"
                     f"  he={color(str(s['hi_ent']).rjust(3),  C.YELLOW)}"
@@ -116,7 +116,12 @@ def live_guard():
                 time.sleep(1)
         except KeyboardInterrupt:
             print()
-            if _prompt_bool("Keep guard running in background?", False):
+            try:
+                keep = _prompt_bool("Keep guard running in background?", False)
+            except (KeyboardInterrupt, EOFError):
+                engine.stop()
+                raise
+            if keep:
                 ok("Guard continues in background (status shown in main menu).")
             else:
                 engine.stop()
@@ -137,7 +142,7 @@ def _manual_respond(engine: GuardEngine):
     if not strong:
         nfo("No process has the recent burst files open for writing.")
         for pid, (name, hits, _) in culprits.items():
-            nfo(f"Weak match (same directory): PID={pid} {name}")
+            nfo(f"Weak match (same directory): PID={pid} {plain(name)}")
         return
     section("Culprits")
     for pid, (name, hits, _) in strong.items():
@@ -146,7 +151,7 @@ def _manual_respond(engine: GuardEngine):
         except Exception:
             why = "process exited"
         print("  " + color("│", C.YELLOW) + "  " + color(f"PID={pid}", C.YELLOW) +
-              "  " + color(name, C.RED) + "  " + color(hits[0][:50], C.DIM) +
+              "  " + color(plain(name), C.RED) + "  " + color(plain(hits[0]), C.DIM) +
               (color(f"  [protected: {why}]", C.GREEN) if why else ""))
     action = engine.cfg.kill_action
     if _confirm_typed(f"{action.upper()} {len(strong)} process(es)"):

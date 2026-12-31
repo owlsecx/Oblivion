@@ -1,9 +1,5 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
 import platform
 import sys
 

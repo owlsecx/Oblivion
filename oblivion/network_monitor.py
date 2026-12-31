@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
+from .engine import plain
+from .engine import warn
 from .engine import _ALERT_LOG
 from .engine import C, HAVE_PSUTIL, _prompt_bool, banner, clear, color, err, human_size, nfo, ok, print_header, row, section
 from .engine import SUSPICIOUS_PORTS
@@ -21,6 +19,7 @@ def network_monitor():
     result = scan_network()
     if result.get("error"):
         err(result["error"])
+        warn("Nothing can be said about the connections."); return
 
     section("Summary")
     total_foreign = len(result.get("all_foreign", []))
@@ -40,7 +39,7 @@ def network_monitor():
         for c in result["suspicious_ports"]:
             print("  " + color("[SUSP]", C.RED + C.BOLD) + "  " +
                   color(f"PID={str(c.get('pid','?')).ljust(7)}", C.YELLOW) +
-                  color(f"{c.get('name','?')[:16]:<17}", C.WHITE) +
+                  color(f"{plain(c.get('name','?'))[:16]:<17}", C.WHITE) +
                   color(f"→ {c['rip']}:{c['rport']}", C.RED) +
                   color(f"  status={c.get('status','?')}", C.DIM))
             _ALERT_LOG.add("critical",
@@ -53,10 +52,10 @@ def network_monitor():
             cc = C.RED if c.get("rport") in SUSPICIOUS_PORTS else C.DIM
             print("  " + color("│", C.YELLOW) + "  " +
                   color(f"{c['rip']}:{c['rport']}", cc) +
-                  color(f"  PID={c.get('pid','?')} {c.get('name','?')}  {c.get('status','')}",
+                  color(f"  PID={c.get('pid','?')} {plain(c.get('name','?'))}  {c.get('status','')}",
                         C.DIM))
 
-    if susp_port == 0 and total_foreign == 0:
-        ok("No suspicious network activity detected.")
-    elif susp_port == 0:
-        ok("No suspicious ports detected in active connections.")
+        if total_foreign > 50:
+            nfo(f"... and {total_foreign - 50} more.")
+    if susp_port == 0:
+        ok("No connection uses a port known from remote control tools, Tor or IRC.")

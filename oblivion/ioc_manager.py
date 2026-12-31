@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-from . import engine
-
-from . import engine
-
+from .engine import warn
 import os
 
 from .engine import _ALERT_LOG
@@ -103,7 +100,7 @@ def _ioc_action(ioc: IOCDatabase, action: str, h_count: int):
         section("Hashes")
         for sha, lbl in list(ioc.all_hashes().items())[:50]:
             print("  " + color("│", C.YELLOW) + "  " +
-                  color(sha[:16] + "…", C.CYAN) + "  " +
+                  color(sha, C.CYAN) + "  " +
                   color(lbl or "(no label)", C.DIM))
         if h_count > 50:
             nfo(f"… and {h_count-50} more.")
@@ -121,7 +118,8 @@ def _ioc_action(ioc: IOCDatabase, action: str, h_count: int):
                 alert_print(f"YARA MATCH — {', '.join(rules)}")
                 _ALERT_LOG.add("critical", f"YARA check hit: {fp} rules={','.join(rules)}")
             else:
-                ok("No YARA rule matched.")
+                why = _YARA.failed.pop(fp, "above the size limit" if os.path.getsize(fp) > _CFG.max_hash_mb * 1_048_576 else "")
+                warn(f"YARA rules not run: {why}") if why else ok("No YARA rule matched.")
         sha = file_sha256(fp)
         nfo(f"SHA-256: {sha}")
         if sha:
@@ -132,6 +130,8 @@ def _ioc_action(ioc: IOCDatabase, action: str, h_count: int):
                     f"IOC check hit: {fp}  sha256={sha[:16]}  label={label}")
             else:
                 ok("Hash not in IOC database.")
+        else:
+            err("File cannot be read.")
         note = ioc.check_path(fp)
         if note:
             alert_print(f"IOC MATCH — path pattern: {note}")
